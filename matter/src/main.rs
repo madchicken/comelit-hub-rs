@@ -1,6 +1,7 @@
 mod bridge;
 mod covering;
 mod dehumidifier;
+mod door;
 mod light;
 mod mdns;
 mod thermostat;
@@ -31,17 +32,18 @@ use rs_matter::utils::init::InitMaybeUninit;
 use rs_matter::Matter;
 
 use comelit_client_rs::{
-    ComelitClient, ComelitObserver, ComelitOptionsBuilder, DeviceStatus, HomeDeviceData,
+    ComelitClient, ComelitObserver, ComelitOptionsBuilder, DeviceStatus, DoorDeviceData, HomeDeviceData,
     ObjectSubtype, State, StatusUpdate, get_secrets,
 };
 use tokio::sync::mpsc;
 
 use bridge::{
     BridgeMetadata, BridgedEntry, BridgedInfo, ComelitBridgeHandler, CoveringEntry,
-    DehumidifierEntry, LightEntry, ThermostatEntry,
+    DehumidifierEntry, DoorEntry, LightEntry, ThermostatEntry,
 };
 use covering::ComelitCoveringHandler;
 use dehumidifier::{ComelitDehumidifierOnOffHandler, ComelitHumidityMeasurementHandler, DehumidifierMatterState, DehumidifierMatterSink, MultiDehumidifierObserver};
+use door::{ComelitDoorLockHandler, DoorMatterState, MultiDoorObserver};
 use light::{ComelitLightHandler, LightState, MultiLightObserver, MqttCommand};
 use thermostat::ComelitThermostatHandler;
 
@@ -83,7 +85,7 @@ impl StatusUpdate for DeferredObserver {
 // ── CLI args ──────────────────────────────────────────────────────────────────
 
 #[derive(Parser, Debug)]
-#[command(name = "comelit-matter", about = "Comelit → Matter bridge (all lights)")]
+#[command(name = "comelit-matter", about = "Comelit → Matter bridge")]
 struct Args {
     /// Comelit hub hostname or IP
     #[arg(long, env = "COMELIT_HOST")]
@@ -97,19 +99,65 @@ struct Args {
     #[arg(long, env = "COMELIT_PASSWORD", default_value = "admin")]
     password: String,
 
-    /// Path to the same settings JSON file used by the HAP bridge (only the
-    /// `window_covering` section is read; every other field is ignored).
+    /// Path to the same settings JSON file used by the HAP bridge (the
+    /// `mount_*` flags and the `window_covering` and `door` sections are read;
+    /// every other field is ignored).
     #[arg(long, env = "COMELIT_SETTINGS")]
     settings: Option<String>,
 }
 
-/// Reads only the `window_covering` section out of the same settings JSON
-/// file the HAP bridge uses (`hap::settings::Settings`). Unknown fields
-/// (pairing_code, mount_*, prometheus_*, ...) are ignored by serde.
+/// The part of the HAP bridge settings JSON (`hap::settings::Settings`) that
+/// applies to Matter too. Unknown fields (pairing_code, prometheus_*,
+/// doorbell_video, ...) are ignored by serde.
+///
+/// A missing `mount_*` flag mounts that device type: the HAP bridge always
+/// writes them, and a Matter-only settings file may hold just the timings.
 #[derive(serde::Deserialize, Default)]
 struct MatterSettings {
     #[serde(default)]
+    mount_lights: Option<bool>,
+    #[serde(default)]
+    mount_window_covering: Option<bool>,
+    /// Thermostats and the dehumidifiers that come with them.
+    #[serde(default)]
+    mount_thermo: Option<bool>,
+    #[serde(default)]
+    mount_doors: Option<bool>,
+    #[serde(default)]
     window_covering: comelit_client_rs::covering::WindowCoveringSettings,
+    #[serde(default)]
+    door: DoorSettings,
+}
+
+/// Same fields and defaults as `hap::settings::DoorSettings`, in seconds.
+#[derive(serde::Deserialize)]
+#[serde(default)]
+struct DoorSettings {
+    /// How long the door takes to open, and to close.
+    opening_closing_time: u64,
+    /// How long it stays open.
+    opened_time: u64,
+}
+
+impl Default for DoorSettings {
+    fn default() -> Self {
+        Self {
+            opening_closing_time: 60,
+            opened_time: 60,
+        }
+    }
+}
+
+impl DoorSettings {
+    /// How long a door stays unlocked after the open impulse: until it has
+    /// opened, stayed open and closed again, as the HAP door shows it.
+    fn unlocked_time(&self) -> Duration {
+        Duration::from_secs(2 * self.opening_closing_time + self.opened_time)
+    }
+}
+
+fn mounted(flag: Option<bool>) -> bool {
+    flag.unwrap_or(true)
 }
 
 fn load_settings(path: &Option<String>) -> MatterSettings {
@@ -250,13 +298,55 @@ async fn run_bridge(args: &Args) -> anyhow::Result<()> {
         .collect();
     dehumidifier_data.sort_by(|a, b| a.0.cmp(&b.0));
 
-    if lights_data.is_empty() && covering_data.is_empty() && thermostat_data.is_empty() && dehumidifier_data.is_empty() {
-        return Err(anyhow::anyhow!("No lights, window coverings, thermostats, or dehumidifiers found in Comelit index"));
+    // Doors and gates: the index doesn't always carry their status, ask for it
+    // like the HAP bridge does.
+    let mut door_data: Vec<(String, String, bool)> = Vec::new();
+    if mounted(settings.mount_doors) {
+        let doors: Vec<DoorDeviceData> = index
+            .iter()
+            .filter_map(|entry| match entry.value() {
+                HomeDeviceData::Door(d) => Some(d.clone()),
+                _ => None,
+            })
+            .collect();
+        for door in doors {
+            let status = match client.info::<DoorDeviceData>(&door.id, 1).await {
+                Ok(info) => info.into_iter().next().and_then(|d| d.status).or(door.status),
+                Err(e) => {
+                    warn!("Cannot read the status of door {}: {e}", door.id);
+                    door.status
+                }
+            };
+            let label = door.description.clone().unwrap_or_else(|| door.id.clone());
+            door_data.push((door.id.clone(), label, door::is_open(status.as_ref())));
+        }
+        door_data.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    // The same `mount_*` flags as the HAP bridge.
+    if !mounted(settings.mount_lights) {
+        lights_data.clear();
+    }
+    if !mounted(settings.mount_window_covering) {
+        covering_data.clear();
+    }
+    if !mounted(settings.mount_thermo) {
+        thermostat_data.clear();
+        dehumidifier_data.clear();
+    }
+
+    if lights_data.is_empty()
+        && covering_data.is_empty()
+        && thermostat_data.is_empty()
+        && dehumidifier_data.is_empty()
+        && door_data.is_empty()
+    {
+        return Err(anyhow::anyhow!("No lights, window coverings, thermostats, dehumidifiers or doors to bridge (check the Comelit index and the mount_* settings)"));
     }
 
     info!(
-        "Discovered {} lights, {} window coverings, {} thermostats, {} dehumidifiers:",
-        lights_data.len(), covering_data.len(), thermostat_data.len(), dehumidifier_data.len()
+        "Discovered {} lights, {} window coverings, {} thermostats, {} dehumidifiers, {} doors:",
+        lights_data.len(), covering_data.len(), thermostat_data.len(), dehumidifier_data.len(), door_data.len()
     );
     let mut next_ep: u16 = 2;
     for (id, label, on) in &lights_data {
@@ -273,6 +363,10 @@ async fn run_bridge(args: &Args) -> anyhow::Result<()> {
     }
     for (id, label, state) in &dehumidifier_data {
         info!("  ep{}: dehumidifier {} ({}) — active={} humidity={:.1}", next_ep, label, id, state.dehumidifier_active, state.humidity);
+        next_ep += 1;
+    }
+    for (id, label, open) in &door_data {
+        info!("  ep{}: door {} ({}) — {}", next_ep, label, id, if *open { "open" } else { "closed" });
         next_ep += 1;
     }
 
@@ -333,16 +427,32 @@ async fn run_bridge(args: &Args) -> anyhow::Result<()> {
         ep_id += 1;
     }
 
+    // Doors come last, so adding them keeps the endpoint ids of the others.
+    let mut door_states: Vec<Arc<DoorMatterState>> = Vec::new();
+    for (id, _, initial_open) in &door_data {
+        door_states.push(DoorMatterState::new(
+            ep_id,
+            id.clone(),
+            *initial_open,
+            settings.door.unlocked_time(),
+            tokio::runtime::Handle::current(),
+            cmd_tx.clone(),
+        ));
+        ep_id += 1;
+    }
+
     let light_observer = Arc::new(MultiLightObserver { states: light_states.clone() });
     let covering_observer = Arc::new(covering::MultiCoveringObserver { states: covering_states.clone() });
     let thermostat_observer = Arc::new(thermostat::MultiThermostatObserver { states: thermostat_states.clone() });
     let dehumidifier_observer = Arc::new(MultiDehumidifierObserver { states: dehumidifier_states.clone() });
+    let door_observer = Arc::new(MultiDoorObserver { states: door_states.clone() });
 
     struct FanOutObserver {
         light: Arc<MultiLightObserver>,
         covering: Arc<covering::MultiCoveringObserver>,
         thermostat: Arc<thermostat::MultiThermostatObserver>,
         dehumidifier: Arc<MultiDehumidifierObserver>,
+        door: Arc<MultiDoorObserver>,
     }
 
     #[async_trait]
@@ -352,6 +462,7 @@ async fn run_bridge(args: &Args) -> anyhow::Result<()> {
             self.covering.status_update(device).await;
             self.thermostat.status_update(device).await;
             self.dehumidifier.status_update(device).await;
+            self.door.status_update(device).await;
         }
     }
 
@@ -360,6 +471,7 @@ async fn run_bridge(args: &Args) -> anyhow::Result<()> {
         covering: covering_observer,
         thermostat: thermostat_observer,
         dehumidifier: dehumidifier_observer,
+        door: door_observer,
     }) as _);
 
     // ── 5. Subscribe to MQTT push for every discovered device ─────────────────
@@ -371,6 +483,9 @@ async fn run_bridge(args: &Args) -> anyhow::Result<()> {
         client.subscribe(id).await?;
     }
     for (id, _, _) in &thermostat_data {
+        client.subscribe(id).await?;
+    }
+    for (id, _, _) in &door_data {
         client.subscribe(id).await?;
     }
 
@@ -398,6 +513,7 @@ async fn run_bridge(args: &Args) -> anyhow::Result<()> {
             covering_states, covering_data,
             thermostat_states, thermostat_data,
             dehumidifier_states, dehumidifier_data,
+            door_states, door_data,
         ))?;
 
     matter_thread
@@ -425,6 +541,8 @@ fn run_matter(
     thermostat_data: Vec<(String, String, comelit_client_rs::thermostat::ThermostatState)>,
     dehumidifier_states: Vec<Arc<DehumidifierMatterState>>,
     dehumidifier_data: Vec<(String, String, comelit_client_rs::humidity::HumidityState)>,
+    door_states: Vec<Arc<DoorMatterState>>,
+    door_data: Vec<(String, String, bool)>,
 ) -> anyhow::Result<()> {
     // The stack is large: build it in place on the heap rather than on this
     // thread's stack. A fresh one per call, since `main` restarts the whole
@@ -491,6 +609,17 @@ fn run_matter(
         }));
     }
 
+    for (state, (device_id, label, _)) in door_states.into_iter().zip(door_data.iter()) {
+        let ep_id = state.ep_id;
+        entries.push(BridgedEntry::Door(DoorEntry {
+            ep_id,
+            door_lock: ComelitDoorLockHandler::new(Dataver::new_rand(&mut rand), state),
+            desc: desc::DescHandler::new(Dataver::new_rand(&mut rand)),
+            groups: groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter),
+            bridged: BridgedInfo::new(Dataver::new_rand(&mut rand), label.clone(), device_id.clone()),
+        }));
+    }
+
     let agg_desc = desc::DescHandler::new_aggregator(Dataver::new_rand(&mut rand));
     let metadata = BridgeMetadata::new(&entries);
     let bridge = ComelitBridgeHandler::new(agg_desc, entries);
@@ -524,4 +653,34 @@ fn data_model<'a>(
             )
             .chain(|e, _| e != ROOT_ENDPOINT_ID, bridge),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hap_settings_file_drives_mounts_and_door_timings() {
+        let s: MatterSettings = serde_json::from_str(
+            r#"{"pairing_code":[1,1,1,2,2,3,3,3],"mount_lights":true,"mount_window_covering":false,
+                "mount_thermo":true,"mount_doors":false,"mount_doorbells":false,
+                "window_covering":{"opening_time":30,"closing_time":31},
+                "door":{"opening_closing_time":10,"opened_time":20}}"#,
+        )
+        .unwrap();
+        assert!(mounted(s.mount_lights));
+        assert!(!mounted(s.mount_window_covering));
+        assert!(!mounted(s.mount_doors));
+        assert_eq!(s.window_covering.opening_time, 30);
+        assert_eq!(s.door.unlocked_time(), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn timings_only_file_mounts_everything() {
+        let s: MatterSettings =
+            serde_json::from_str(r#"{"window_covering":{"opening_time":30,"closing_time":31}}"#)
+                .unwrap();
+        assert!(mounted(s.mount_lights) && mounted(s.mount_thermo) && mounted(s.mount_doors));
+        assert_eq!(s.door.unlocked_time(), Duration::from_secs(180));
+    }
 }
