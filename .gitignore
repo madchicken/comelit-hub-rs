@@ -8,3 +8,6 @@ data/
 .zed
 .superpowers
 .env
+
+# Comelit app packages (reverse engineering)
+*.xapk

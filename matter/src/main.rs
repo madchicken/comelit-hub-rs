@@ -6,39 +6,29 @@ mod mdns;
 mod thermostat;
 
 use core::pin::pin;
-use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_io::Async;
 use async_trait::async_trait;
 use clap::Parser;
-use embassy_futures::select::select4;
 use log::{error, info, warn};
 use tokio::sync::RwLock;
 
 use rs_matter::crypto::{default_crypto, Crypto};
-use rs_matter::dm::clusters::app::on_off::{self};
 use rs_matter::dm::clusters::basic_info::BasicInfoConfig;
 use rs_matter::dm::clusters::desc;
 use rs_matter::dm::clusters::groups;
-use rs_matter::dm::clusters::net_comm::SharedNetworks;
 use rs_matter::dm::devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_COMM};
-use rs_matter::dm::endpoints;
-use rs_matter::dm::events::NoEvents;
+use rs_matter::dm::endpoints::ROOT_ENDPOINT_ID;
 use rs_matter::dm::networks::eth::EthNetwork;
 use rs_matter::dm::networks::SysNetifs;
-use rs_matter::dm::subscriptions::Subscriptions;
-use rs_matter::dm::{DataModel, DataModelHandler, Dataver};
-use rs_matter::pairing::DiscoveryCapabilities;
-use rs_matter::pairing::qr::QrTextType;
-use rs_matter::persist::{DirKvBlobStore, SharedKvBlobStore};
-use rs_matter::respond::DefaultResponder;
-use rs_matter::sc::pase::MAX_COMM_WINDOW_TIMEOUT_SECS;
-use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
-use rs_matter::utils::select::Coalesce;
-use rs_matter::utils::storage::pooled::PooledBuffers;
-use rs_matter::{Matter, MATTER_PORT};
+use rs_matter::dm::{Async, DataModel, Dataver, EmptyHandler};
+use rs_matter::persist::DirKvBlobStore;
+use rs_matter::stack::eth::PreexistingEthernet;
+use rs_matter::stack::net::std::StdNetStack;
+use rs_matter::stack::MatterStack;
+use rs_matter::utils::init::InitMaybeUninit;
+use rs_matter::Matter;
 
 use comelit_client_rs::{
     ComelitClient, ComelitObserver, ComelitOptionsBuilder, DeviceStatus, HomeDeviceData,
@@ -48,11 +38,11 @@ use tokio::sync::mpsc;
 
 use bridge::{
     BridgeMetadata, BridgedEntry, BridgedInfo, ComelitBridgeHandler, CoveringEntry,
-    DehumidifierEntry, LightEntry, NonRootMatcher, ThermostatEntry,
+    DehumidifierEntry, LightEntry, ThermostatEntry,
 };
 use covering::ComelitCoveringHandler;
 use dehumidifier::{ComelitDehumidifierOnOffHandler, ComelitHumidityMeasurementHandler, DehumidifierMatterState, DehumidifierMatterSink, MultiDehumidifierObserver};
-use light::{ComelitOnOffHooks, LightState, MultiLightObserver, MqttCommand};
+use light::{ComelitLightHandler, LightState, MultiLightObserver, MqttCommand};
 use thermostat::ComelitThermostatHandler;
 
 // ── Basic device information ─────────────────────────────────────────────────
@@ -389,9 +379,12 @@ async fn run_bridge(args: &Args) -> anyhow::Result<()> {
     let exec_client = client.clone();
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
-            if let Err(e) = exec_client.toggle_device_status(&cmd.device_id, cmd.on).await {
+            let result = exec_client.toggle_device_status(&cmd.device_id, cmd.on).await;
+            if let Err(e) = &result {
                 error!("MQTT toggle error for {}: {e}", cmd.device_id);
             }
+            // The Matter handler may have given up waiting; nothing to do then.
+            let _ = cmd.reply.send(result.map_err(|e| e.to_string()));
         }
     });
 
@@ -416,6 +409,13 @@ async fn run_bridge(args: &Args) -> anyhow::Result<()> {
 
 // ── Matter server ─────────────────────────────────────────────────────────────
 
+/// Bump allocator size of the stack. If it is not enough the stack panics
+/// while starting; an unoptimized build needs more than an optimized one.
+const BUMP_SIZE: usize = 64 * 1024;
+
+type Stack = MatterStack<'static, BUMP_SIZE, EthNetwork<'static>>;
+
+#[allow(clippy::too_many_arguments)]
 fn run_matter(
     light_states: Vec<Arc<LightState>>,
     lights_data: Vec<(String, String, bool)>,
@@ -426,37 +426,37 @@ fn run_matter(
     dehumidifier_states: Vec<Arc<DehumidifierMatterState>>,
     dehumidifier_data: Vec<(String, String, comelit_client_rs::humidity::HumidityState)>,
 ) -> anyhow::Result<()> {
-    let mut matter = Matter::new(&COMELIT_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT, MATTER_PORT);
+    // The stack is large: build it in place on the heap rather than on this
+    // thread's stack. A fresh one per call, since `main` restarts the whole
+    // bridge (and with it this function) after an error.
+    let mut stack_mem = Box::<Stack>::new_uninit();
+    stack_mem.init_with(MatterStack::init(&COMELIT_DEV_DET, TEST_DEV_COMM, &TEST_DEV_ATT));
+    // SAFETY: fully initialized by `init_with` just above.
+    let stack: Box<Stack> = unsafe { stack_mem.assume_init() };
+    let matter = stack.matter();
 
-    let mut kv_buf = [0u8; 4096];
-    let mut kv = DirKvBlobStore::new_default();
-    futures_lite::future::block_on(matter.load_persist(&mut kv, &mut kv_buf))
-        .map_err(|e| anyhow::anyhow!("persist load: {e:?}"))?;
-
-    let buffers = PooledBuffers::<10, _>::new(0);
-    let subscriptions: Subscriptions = Subscriptions::new();
-    let crypto = default_crypto(rand::thread_rng(), DAC_PRIVKEY);
+    // Same directory as before the move to `MatterStack` (`$TMPDIR/rs-matter`),
+    // so an already commissioned bridge keeps its fabrics.
+    let mut store = DirKvBlobStore::new_default();
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     let mut rand = crypto.rand().map_err(|e| anyhow::anyhow!("rand: {e:?}"))?;
 
-    // Build one BridgedEntry per light and per window covering.
-    let mut entries: Vec<BridgedEntry> = Vec::new();
+    // Re-hydrates the persisted fabrics; when the bridge is not commissioned
+    // yet it also prints the pairing QR code and opens the commissioning window.
+    futures_lite::future::block_on(stack.startup(&crypto, &mut store))
+        .map_err(|e| anyhow::anyhow!("matter startup: {e:?}"))?;
+    let kv = stack.kv(store);
+
+    // Build one BridgedEntry per discovered device.
+    let mut entries: Vec<BridgedEntry<'_>> = Vec::new();
     for (state, (device_id, label, _)) in light_states.into_iter().zip(lights_data.iter()) {
         let ep_id = state.ep_id;
-        let hooks = ComelitOnOffHooks::new(state);
         entries.push(BridgedEntry::Light(LightEntry {
             ep_id,
-            on_off: on_off::OnOffHandler::new_standalone(
-                Dataver::new_rand(&mut rand),
-                ep_id,
-                hooks,
-            ),
+            on_off: ComelitLightHandler::new(Dataver::new_rand(&mut rand), state),
             desc: desc::DescHandler::new(Dataver::new_rand(&mut rand)),
-            groups: groups::GroupsHandler::new(Dataver::new_rand(&mut rand)),
-            bridged: BridgedInfo::new(
-                Dataver::new_rand(&mut rand),
-                label.clone(),
-                device_id.clone(),
-            ),
+            groups: groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter),
+            bridged: BridgedInfo::new(Dataver::new_rand(&mut rand), label.clone(), device_id.clone()),
         }));
     }
     for (state, (device_id, label, _)) in covering_states.into_iter().zip(covering_data.iter()) {
@@ -465,12 +465,8 @@ fn run_matter(
             ep_id,
             window_covering: ComelitCoveringHandler::new(Dataver::new_rand(&mut rand), state),
             desc: desc::DescHandler::new(Dataver::new_rand(&mut rand)),
-            groups: groups::GroupsHandler::new(Dataver::new_rand(&mut rand)),
-            bridged: BridgedInfo::new(
-                Dataver::new_rand(&mut rand),
-                label.clone(),
-                device_id.clone(),
-            ),
+            groups: groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter),
+            bridged: BridgedInfo::new(Dataver::new_rand(&mut rand), label.clone(), device_id.clone()),
         }));
     }
     for (state, (device_id, label, _)) in thermostat_states.into_iter().zip(thermostat_data.iter()) {
@@ -479,7 +475,7 @@ fn run_matter(
             ep_id,
             thermostat: ComelitThermostatHandler::new(Dataver::new_rand(&mut rand), state),
             desc: desc::DescHandler::new(Dataver::new_rand(&mut rand)),
-            groups: groups::GroupsHandler::new(Dataver::new_rand(&mut rand)),
+            groups: groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter),
             bridged: BridgedInfo::new(Dataver::new_rand(&mut rand), label.clone(), device_id.clone()),
         }));
     }
@@ -490,7 +486,7 @@ fn run_matter(
             on_off: ComelitDehumidifierOnOffHandler::new(Dataver::new_rand(&mut rand), state.clone()),
             humidity: ComelitHumidityMeasurementHandler::new(Dataver::new_rand(&mut rand), state),
             desc: desc::DescHandler::new(Dataver::new_rand(&mut rand)),
-            groups: groups::GroupsHandler::new(Dataver::new_rand(&mut rand)),
+            groups: groups::GroupsHandler::new(Dataver::new_rand(&mut rand), matter),
             bridged: BridgedInfo::new(Dataver::new_rand(&mut rand), label.clone(), device_id.clone()),
         }));
     }
@@ -499,70 +495,33 @@ fn run_matter(
     let metadata = BridgeMetadata::new(&entries);
     let bridge = ComelitBridgeHandler::new(agg_desc, entries);
 
-    let events = NoEvents::new();
-    let dm = DataModel::new(
-        &matter,
+    // The stack binds a dual-stack (IPv4+IPv6) UDP socket by itself, chains
+    // the operational network clusters onto endpoint 0, and runs transport,
+    // mDNS, the responder and the data model.
+    let run = pin!(stack.run_eth(
+        PreexistingEthernet::new(StdNetStack::new(), SysNetifs, &(), mdns::create_mdns()),
         &crypto,
-        &buffers,
-        &subscriptions,
-        &events,
-        dm_handler(rand, &metadata, &bridge),
-        SharedKvBlobStore::new(kv, kv_buf.as_mut_slice()),
-        SharedNetworks::new(EthNetwork::new_default()),
-    );
+        data_model(matter, rand, &metadata, &bridge),
+        kv,
+        (),
+    ));
 
-    let responder = DefaultResponder::new(&dm);
-    // Bind manually via socket2 instead of `Async::<UdpSocket>::bind` so we can
-    // force a dual-stack (IPv4+IPv6) socket. `MATTER_SOCKET_BIND_ADDR` is `::`
-    // (IPv6 unspecified); on Linux that's dual-stack by default, but macOS/BSD
-    // defaults IPV6_V6ONLY to true, so without this the bridge is unreachable
-    // from any IPv4-only Matter controller on the local network even though
-    // mDNS discovery (which can succeed over IPv6 alone) looks fine.
-    let socket = {
-        use socket2::{Domain, Protocol, Socket, Type};
-        let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))
-            .map_err(|e| anyhow::anyhow!("socket create: {e}"))?;
-        sock.set_only_v6(false)
-            .map_err(|e| anyhow::anyhow!("socket set dual-stack: {e}"))?;
-        sock.bind(&MATTER_SOCKET_BIND_ADDR.into())
-            .map_err(|e| anyhow::anyhow!("socket bind: {e}"))?;
-        Async::<UdpSocket>::new(sock.into())
-            .map_err(|e| anyhow::anyhow!("socket async wrap: {e}"))?
-    };
-
-    if !matter.is_commissioned() {
-        matter
-            .print_standard_qr_text(DiscoveryCapabilities::IP)
-            .map_err(|e| anyhow::anyhow!("qr: {e:?}"))?;
-        matter
-            .print_standard_qr_code(QrTextType::Unicode, DiscoveryCapabilities::IP)
-            .map_err(|e| anyhow::anyhow!("qr code: {e:?}"))?;
-        matter
-            .open_basic_comm_window(MAX_COMM_WINDOW_TIMEOUT_SECS, &crypto, &())
-            .map_err(|e| anyhow::anyhow!("comm window: {e:?}"))?;
-    }
-
-    let mut mdns_fut = pin!(mdns::run_mdns(&matter));
-    let mut transport = pin!(matter.run(&crypto, &socket, &socket, &socket));
-    let mut respond = pin!(responder.run::<4, 4>());
-    let mut dm_job = pin!(dm.run());
-
-    futures_lite::future::block_on(
-        select4(&mut transport, &mut mdns_fut, &mut respond, &mut dm_job).coalesce(),
-    )
-    .map_err(|e| anyhow::anyhow!("matter runtime error: {e:?}"))
+    futures_lite::future::block_on(run).map_err(|e| anyhow::anyhow!("matter runtime error: {e:?}"))
 }
 
-fn dm_handler<'a>(
-    rand: impl rand::RngCore + Copy,
+fn data_model<'a>(
+    matter: &'a Matter<'a>,
+    rand: impl rand::Rng,
     metadata: &'a BridgeMetadata,
-    bridge: &'a ComelitBridgeHandler,
-) -> impl DataModelHandler + 'a {
+    bridge: &'a ComelitBridgeHandler<'a>,
+) -> impl DataModel + 'a {
     (
         metadata,
-        endpoints::EthSysHandlerBuilder::new()
-            .netif_diag(&SysNetifs)
-            .build(rand)
-            .chain(NonRootMatcher, bridge),
+        EmptyHandler
+            .chain(
+                |e, _| e == ROOT_ENDPOINT_ID,
+                Async(Stack::root_handler(matter, &(), rand)),
+            )
+            .chain(|e, _| e != ROOT_ENDPOINT_ID, bridge),
     )
 }

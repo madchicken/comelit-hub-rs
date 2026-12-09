@@ -1,7 +1,7 @@
-use rs_matter::error::Error;
-use rs_matter::transport::network::mdns::astro::AstroMdnsResponder;
-use rs_matter::Matter;
+use rs_matter::transport::network::mdns::astro::AstroMdns;
 
-pub async fn run_mdns(matter: &Matter<'_>) -> Result<(), Error> {
-    AstroMdnsResponder::new().run(matter).await
+/// The mDNS responder handed to the Matter stack: the OS one (Bonjour on
+/// macOS, Avahi's dns_sd compatibility layer on Linux) via `astro-dnssd`.
+pub fn create_mdns() -> AstroMdns {
+    AstroMdns::new()
 }

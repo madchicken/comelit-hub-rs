@@ -1,7 +1,5 @@
 use std::pin::Pin;
 
-use embassy_futures::select::select;
-use rs_matter::dm::clusters::app::on_off::{self, ClusterAsyncHandler as _, NoLevelControl, OnOffHooks as _};
 use rs_matter::dm::clusters::decl::bridged_device_basic_information::{
     self, ClusterHandler as BridgedCH, KeepActiveRequest,
 };
@@ -9,24 +7,24 @@ use rs_matter::dm::clusters::desc::{self, ClusterHandler as DescCH};
 use rs_matter::dm::clusters::groups::{self, ClusterHandler as GroupsCH};
 use rs_matter::dm::clusters::decl::thermostat::{self as thermostat_cluster, ClusterAsyncHandler as _};
 use rs_matter::dm::clusters::decl::window_covering::{self as covering_cluster, ClusterAsyncHandler as _};
-use rs_matter::dm::clusters::decl::on_off as on_off_cluster;
+use rs_matter::dm::clusters::decl::on_off::{self as on_off_cluster, ClusterAsyncHandler as _};
 use rs_matter::dm::clusters::decl::relative_humidity_measurement::{
     self as humidity_cluster, ClusterAsyncHandler as _,
 };
 use rs_matter::dm::devices::{DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_ON_OFF_LIGHT};
 use rs_matter::dm::{
     AsyncHandler, Async as DmAsync, Cluster, Dataver, DeviceType, Endpoint, HandlerContext,
-    InvokeContext, InvokeReply, MatchContext, Matcher, Metadata, Node, ReadContext, ReadReply,
+    InvokeContext, InvokeReply, MatchContext, Metadata, Node, ReadContext, ReadReply,
     WriteContext,
 };
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::tlv::{TLVBuilderParent, Utf8StrBuilder};
-use rs_matter::utils::select::Coalesce;
+use rs_matter::utils::futures::{select, Coalesce};
 use rs_matter::{root_endpoint, with};
 
 use crate::covering::ComelitCoveringHandler;
 use crate::dehumidifier::{ComelitDehumidifierOnOffHandler, ComelitHumidityMeasurementHandler};
-use crate::light::ComelitOnOffHooks;
+use crate::light::ComelitLightHandler;
 use crate::thermostat::ComelitThermostatHandler;
 
 // ── Module-level statics for 'static endpoint data ───────────────────────────
@@ -41,7 +39,7 @@ static LIGHT_CLUSTERS: [Cluster<'static>; 4] = [
     desc::DescHandler::CLUSTER,
     groups::GroupsHandler::CLUSTER,
     <BridgedInfo as BridgedCH>::CLUSTER,
-    ComelitOnOffHooks::CLUSTER,
+    ComelitLightHandler::CLUSTER,
 ];
 
 const DEV_TYPE_WINDOW_COVERING: DeviceType = DeviceType { dtype: 0x0202, drev: 1 };
@@ -116,7 +114,7 @@ impl BridgedCH for BridgedInfo {
         _ctx: impl ReadContext,
         builder: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
-        builder.set(&self.label)
+        Ok(builder.set(&self.label)?)
     }
 
     fn reachable(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
@@ -128,7 +126,7 @@ impl BridgedCH for BridgedInfo {
         _ctx: impl ReadContext,
         builder: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
-        builder.set(&self.unique_id)
+        Ok(builder.set(&self.unique_id)?)
     }
 
     fn handle_keep_active(
@@ -143,33 +141,33 @@ impl BridgedCH for BridgedInfo {
 // ── LightEntry ────────────────────────────────────────────────────────────────
 
 /// All handlers and shared state for a single bridged light endpoint.
-pub struct LightEntry {
+pub struct LightEntry<'a> {
     pub ep_id: u16,
-    pub on_off: on_off::OnOffHandler<'static, ComelitOnOffHooks, NoLevelControl>,
+    pub on_off: ComelitLightHandler,
     pub desc: desc::DescHandler<'static>,
-    pub groups: groups::GroupsHandler,
+    pub groups: groups::GroupsHandler<'a>,
     pub bridged: BridgedInfo,
 }
 
 // ── CoveringEntry ─────────────────────────────────────────────────────────────
 
 /// All handlers and shared state for a single bridged window-covering endpoint.
-pub struct CoveringEntry {
+pub struct CoveringEntry<'a> {
     pub ep_id: u16,
     pub window_covering: ComelitCoveringHandler,
     pub desc: desc::DescHandler<'static>,
-    pub groups: groups::GroupsHandler,
+    pub groups: groups::GroupsHandler<'a>,
     pub bridged: BridgedInfo,
 }
 
 // ── ThermostatEntry ───────────────────────────────────────────────────────────
 
 /// All handlers and shared state for a single bridged thermostat endpoint.
-pub struct ThermostatEntry {
+pub struct ThermostatEntry<'a> {
     pub ep_id: u16,
     pub thermostat: ComelitThermostatHandler,
     pub desc: desc::DescHandler<'static>,
-    pub groups: groups::GroupsHandler,
+    pub groups: groups::GroupsHandler<'a>,
     pub bridged: BridgedInfo,
 }
 
@@ -179,26 +177,26 @@ pub struct ThermostatEntry {
 /// This is a separate endpoint from its parent thermostat's `ThermostatEntry`
 /// — see the design spec for why (Comelit's dehumidifier runs alongside
 /// cooling, not instead of it, so it cannot be folded into `SystemMode`).
-pub struct DehumidifierEntry {
+pub struct DehumidifierEntry<'a> {
     pub ep_id: u16,
     pub on_off: ComelitDehumidifierOnOffHandler,
     pub humidity: ComelitHumidityMeasurementHandler,
     pub desc: desc::DescHandler<'static>,
-    pub groups: groups::GroupsHandler,
+    pub groups: groups::GroupsHandler<'a>,
     pub bridged: BridgedInfo,
 }
 
 // ── BridgedEntry ──────────────────────────────────────────────────────────────
 
 /// One bridged endpoint: a light, a window covering, or a thermostat.
-pub enum BridgedEntry {
-    Light(LightEntry),
-    WindowCovering(CoveringEntry),
-    Thermostat(ThermostatEntry),
-    Dehumidifier(DehumidifierEntry),
+pub enum BridgedEntry<'a> {
+    Light(LightEntry<'a>),
+    WindowCovering(CoveringEntry<'a>),
+    Thermostat(ThermostatEntry<'a>),
+    Dehumidifier(DehumidifierEntry<'a>),
 }
 
-impl BridgedEntry {
+impl BridgedEntry<'_> {
     fn ep_id(&self) -> u16 {
         match self {
             BridgedEntry::Light(l) => l.ep_id,
@@ -212,20 +210,20 @@ impl BridgedEntry {
 // ── ComelitBridgeHandler ──────────────────────────────────────────────────────
 
 /// Handles all non-root endpoints: aggregator (ep1) and bridged lights (ep2+).
-pub struct ComelitBridgeHandler {
+pub struct ComelitBridgeHandler<'a> {
     agg_desc: desc::DescHandler<'static>,
-    entries: Vec<BridgedEntry>,
+    entries: Vec<BridgedEntry<'a>>,
 }
 
-impl ComelitBridgeHandler {
-    pub fn new(agg_desc: desc::DescHandler<'static>, entries: Vec<BridgedEntry>) -> Self {
+impl<'a> ComelitBridgeHandler<'a> {
+    pub fn new(agg_desc: desc::DescHandler<'static>, entries: Vec<BridgedEntry<'a>>) -> Self {
         Self { agg_desc, entries }
     }
 
     /// Recursive balanced select tree over boxed futures.
-    fn select_all<'a>(
-        mut futs: Vec<Pin<Box<dyn core::future::Future<Output = Result<(), Error>> + 'a>>>,
-    ) -> Pin<Box<dyn core::future::Future<Output = Result<(), Error>> + 'a>> {
+    fn select_all<'f>(
+        mut futs: Vec<Pin<Box<dyn core::future::Future<Output = Result<(), Error>> + 'f>>>,
+    ) -> Pin<Box<dyn core::future::Future<Output = Result<(), Error>> + 'f>> {
         match futs.len() {
             0 => Box::pin(core::future::pending()),
             1 => futs.pop().unwrap(),
@@ -239,7 +237,7 @@ impl ComelitBridgeHandler {
     }
 }
 
-impl AsyncHandler for ComelitBridgeHandler {
+impl AsyncHandler for ComelitBridgeHandler<'_> {
     async fn read(
         &self,
         ctx: impl ReadContext,
@@ -260,8 +258,8 @@ impl AsyncHandler for ComelitBridgeHandler {
                     DmAsync(groups::HandlerAdaptor(&light.groups)).read(ctx, reply).await,
                 c if c == bridged_device_basic_information::FULL_CLUSTER.id =>
                     DmAsync(bridged_device_basic_information::HandlerAdaptor(&light.bridged)).read(ctx, reply).await,
-                c if c == ComelitOnOffHooks::CLUSTER.id =>
-                    on_off::HandlerAsyncAdaptor(&light.on_off).read(ctx, reply).await,
+                c if c == ComelitLightHandler::CLUSTER.id =>
+                    on_off_cluster::HandlerAsyncAdaptor(&light.on_off).read(ctx, reply).await,
                 _ => Err(ErrorCode::ClusterNotFound.into()),
             },
             Some(BridgedEntry::WindowCovering(covering)) => match cluster_id {
@@ -309,8 +307,8 @@ impl AsyncHandler for ComelitBridgeHandler {
 
         match self.entries.iter().find(|e| e.ep_id() == ep_id) {
             Some(BridgedEntry::Light(light)) => match cluster_id {
-                c if c == ComelitOnOffHooks::CLUSTER.id =>
-                    on_off::HandlerAsyncAdaptor(&light.on_off).write(ctx).await,
+                c if c == ComelitLightHandler::CLUSTER.id =>
+                    on_off_cluster::HandlerAsyncAdaptor(&light.on_off).write(ctx).await,
                 _ => Err(ErrorCode::AttributeNotFound.into()),
             },
             Some(BridgedEntry::WindowCovering(covering)) => match cluster_id {
@@ -342,8 +340,8 @@ impl AsyncHandler for ComelitBridgeHandler {
 
         match self.entries.iter().find(|e| e.ep_id() == ep_id) {
             Some(BridgedEntry::Light(light)) => match cluster_id {
-                c if c == ComelitOnOffHooks::CLUSTER.id =>
-                    on_off::HandlerAsyncAdaptor(&light.on_off).invoke(ctx, reply).await,
+                c if c == ComelitLightHandler::CLUSTER.id =>
+                    on_off_cluster::HandlerAsyncAdaptor(&light.on_off).invoke(ctx, reply).await,
                 _ => Err(ErrorCode::CommandNotFound.into()),
             },
             Some(BridgedEntry::WindowCovering(covering)) => match cluster_id {
@@ -390,8 +388,8 @@ impl AsyncHandler for ComelitBridgeHandler {
                     if cl.map(|c| c == bridged_device_basic_information::FULL_CLUSTER.id).unwrap_or(true) {
                         BridgedCH::dataver_changed(&light.bridged);
                     }
-                    if cl.map(|c| c == ComelitOnOffHooks::CLUSTER.id).unwrap_or(true) {
-                        on_off::HandlerAsyncAdaptor(&light.on_off).bump_dataver(&ctx);
+                    if cl.map(|c| c == ComelitLightHandler::CLUSTER.id).unwrap_or(true) {
+                        on_off_cluster::HandlerAsyncAdaptor(&light.on_off).bump_dataver(&ctx);
                     }
                 }
                 BridgedEntry::WindowCovering(covering) => {
@@ -466,17 +464,6 @@ impl AsyncHandler for ComelitBridgeHandler {
     }
 }
 
-// ── NonRootMatcher ────────────────────────────────────────────────────────────
-
-/// Matches any endpoint >= 1 (excludes root endpoint 0).
-pub struct NonRootMatcher;
-
-impl Matcher for NonRootMatcher {
-    fn matches(&self, ctx: impl MatchContext) -> bool {
-        ctx.endpt().map(|e| e >= 1).unwrap_or(true)
-    }
-}
-
 // ── BridgeMetadata ────────────────────────────────────────────────────────────
 
 /// `Metadata` backed by a runtime-built endpoint list.
@@ -485,7 +472,7 @@ pub struct BridgeMetadata {
 }
 
 impl BridgeMetadata {
-    pub fn new(entries: &[BridgedEntry]) -> Self {
+    pub fn new(entries: &[BridgedEntry<'_>]) -> Self {
         let mut endpoints = vec![
             ROOT_EP,
             Endpoint::new(1, &AGG_DEVICE_TYPES, &AGG_CLUSTERS),
