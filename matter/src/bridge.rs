@@ -8,10 +8,13 @@ use rs_matter::dm::clusters::groups::{self, ClusterHandler as GroupsCH};
 use rs_matter::dm::clusters::decl::thermostat::{self as thermostat_cluster, ClusterAsyncHandler as _};
 use rs_matter::dm::clusters::decl::window_covering::{self as covering_cluster, ClusterAsyncHandler as _};
 use rs_matter::dm::clusters::decl::on_off::{self as on_off_cluster, ClusterAsyncHandler as _};
+use rs_matter::dm::clusters::decl::door_lock::{self as door_lock_cluster, ClusterAsyncHandler as _};
 use rs_matter::dm::clusters::decl::relative_humidity_measurement::{
     self as humidity_cluster, ClusterAsyncHandler as _,
 };
-use rs_matter::dm::devices::{DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_ON_OFF_LIGHT};
+use rs_matter::dm::devices::{
+    DEV_TYPE_AGGREGATOR, DEV_TYPE_BRIDGED_NODE, DEV_TYPE_DOOR_LOCK, DEV_TYPE_ON_OFF_LIGHT,
+};
 use rs_matter::dm::{
     AsyncHandler, Async as DmAsync, Cluster, Dataver, DeviceType, Endpoint, HandlerContext,
     InvokeContext, InvokeReply, MatchContext, Metadata, Node, ReadContext, ReadReply,
@@ -23,6 +26,7 @@ use rs_matter::utils::futures::{select, Coalesce};
 use rs_matter::{root_endpoint, with};
 
 use crate::covering::ComelitCoveringHandler;
+use crate::door::ComelitDoorLockHandler;
 use crate::dehumidifier::{ComelitDehumidifierOnOffHandler, ComelitHumidityMeasurementHandler};
 use crate::light::ComelitLightHandler;
 use crate::thermostat::ComelitThermostatHandler;
@@ -78,6 +82,16 @@ static DEHUMIDIFIER_CLUSTERS: [Cluster<'static>; 5] = [
     <BridgedInfo as BridgedCH>::CLUSTER,
     ComelitDehumidifierOnOffHandler::CLUSTER,
     ComelitHumidityMeasurementHandler::CLUSTER,
+];
+
+// Comelit doors and gates only take an "open" impulse: Door Lock is the Matter
+// device type whose controls fit (unlock = open; it locks again by itself).
+static DOOR_DEVICE_TYPES: [DeviceType; 2] = [DEV_TYPE_DOOR_LOCK, DEV_TYPE_BRIDGED_NODE];
+static DOOR_CLUSTERS: [Cluster<'static>; 4] = [
+    desc::DescHandler::CLUSTER,
+    groups::GroupsHandler::CLUSTER,
+    <BridgedInfo as BridgedCH>::CLUSTER,
+    ComelitDoorLockHandler::CLUSTER,
 ];
 
 // ── BridgedInfo ───────────────────────────────────────────────────────────────
@@ -186,14 +200,25 @@ pub struct DehumidifierEntry<'a> {
     pub bridged: BridgedInfo,
 }
 
+/// All handlers and shared state for a single bridged door endpoint.
+pub struct DoorEntry<'a> {
+    pub ep_id: u16,
+    pub door_lock: ComelitDoorLockHandler,
+    pub desc: desc::DescHandler<'static>,
+    pub groups: groups::GroupsHandler<'a>,
+    pub bridged: BridgedInfo,
+}
+
 // ── BridgedEntry ──────────────────────────────────────────────────────────────
 
-/// One bridged endpoint: a light, a window covering, or a thermostat.
+/// One bridged endpoint: a light, a window covering, a thermostat, a
+/// dehumidifier or a door.
 pub enum BridgedEntry<'a> {
     Light(LightEntry<'a>),
     WindowCovering(CoveringEntry<'a>),
     Thermostat(ThermostatEntry<'a>),
     Dehumidifier(DehumidifierEntry<'a>),
+    Door(DoorEntry<'a>),
 }
 
 impl BridgedEntry<'_> {
@@ -203,6 +228,7 @@ impl BridgedEntry<'_> {
             BridgedEntry::WindowCovering(c) => c.ep_id,
             BridgedEntry::Thermostat(t) => t.ep_id,
             BridgedEntry::Dehumidifier(d) => d.ep_id,
+            BridgedEntry::Door(d) => d.ep_id,
         }
     }
 }
@@ -297,6 +323,17 @@ impl AsyncHandler for ComelitBridgeHandler<'_> {
                     humidity_cluster::HandlerAsyncAdaptor(&dehumidifier.humidity).read(ctx, reply).await,
                 _ => Err(ErrorCode::ClusterNotFound.into()),
             },
+            Some(BridgedEntry::Door(door)) => match cluster_id {
+                c if c == desc::DescHandler::CLUSTER.id =>
+                    DmAsync(desc::HandlerAdaptor(&door.desc)).read(ctx, reply).await,
+                c if c == groups::GroupsHandler::CLUSTER.id =>
+                    DmAsync(groups::HandlerAdaptor(&door.groups)).read(ctx, reply).await,
+                c if c == bridged_device_basic_information::FULL_CLUSTER.id =>
+                    DmAsync(bridged_device_basic_information::HandlerAdaptor(&door.bridged)).read(ctx, reply).await,
+                c if c == ComelitDoorLockHandler::CLUSTER.id =>
+                    door_lock_cluster::HandlerAsyncAdaptor(&door.door_lock).read(ctx, reply).await,
+                _ => Err(ErrorCode::ClusterNotFound.into()),
+            },
             None => Err(ErrorCode::EndpointNotFound.into()),
         }
     }
@@ -324,6 +361,11 @@ impl AsyncHandler for ComelitBridgeHandler<'_> {
             Some(BridgedEntry::Dehumidifier(dehumidifier)) => match cluster_id {
                 c if c == ComelitDehumidifierOnOffHandler::CLUSTER.id =>
                     on_off_cluster::HandlerAsyncAdaptor(&dehumidifier.on_off).write(ctx).await,
+                _ => Err(ErrorCode::AttributeNotFound.into()),
+            },
+            Some(BridgedEntry::Door(door)) => match cluster_id {
+                c if c == ComelitDoorLockHandler::CLUSTER.id =>
+                    door_lock_cluster::HandlerAsyncAdaptor(&door.door_lock).write(ctx).await,
                 _ => Err(ErrorCode::AttributeNotFound.into()),
             },
             None => Err(ErrorCode::EndpointNotFound.into()),
@@ -357,6 +399,11 @@ impl AsyncHandler for ComelitBridgeHandler<'_> {
             Some(BridgedEntry::Dehumidifier(dehumidifier)) => match cluster_id {
                 c if c == ComelitDehumidifierOnOffHandler::CLUSTER.id =>
                     on_off_cluster::HandlerAsyncAdaptor(&dehumidifier.on_off).invoke(ctx, reply).await,
+                _ => Err(ErrorCode::CommandNotFound.into()),
+            },
+            Some(BridgedEntry::Door(door)) => match cluster_id {
+                c if c == ComelitDoorLockHandler::CLUSTER.id =>
+                    door_lock_cluster::HandlerAsyncAdaptor(&door.door_lock).invoke(ctx, reply).await,
                 _ => Err(ErrorCode::CommandNotFound.into()),
             },
             None => Err(ErrorCode::EndpointNotFound.into()),
@@ -437,6 +484,20 @@ impl AsyncHandler for ComelitBridgeHandler<'_> {
                         humidity_cluster::HandlerAsyncAdaptor(&dehumidifier.humidity).bump_dataver(&ctx);
                     }
                 }
+                BridgedEntry::Door(door) => {
+                    if cl.map(|c| c == desc::DescHandler::CLUSTER.id).unwrap_or(true) {
+                        DescCH::dataver_changed(&door.desc);
+                    }
+                    if cl.map(|c| c == groups::GroupsHandler::CLUSTER.id).unwrap_or(true) {
+                        GroupsCH::dataver_changed(&door.groups);
+                    }
+                    if cl.map(|c| c == bridged_device_basic_information::FULL_CLUSTER.id).unwrap_or(true) {
+                        BridgedCH::dataver_changed(&door.bridged);
+                    }
+                    if cl.map(|c| c == ComelitDoorLockHandler::CLUSTER.id).unwrap_or(true) {
+                        door_lock_cluster::HandlerAsyncAdaptor(&door.door_lock).bump_dataver(&ctx);
+                    }
+                }
             }
         }
     }
@@ -453,6 +514,7 @@ impl AsyncHandler for ComelitBridgeHandler<'_> {
                 }
                 BridgedEntry::Thermostat(t) => Box::pin(t.thermostat.run(&ctx)) as DynFut<'_>,
                 BridgedEntry::Dehumidifier(d) => Box::pin(d.on_off.run(&ctx)) as DynFut<'_>,
+                BridgedEntry::Door(d) => Box::pin(d.door_lock.run(&ctx)) as DynFut<'_>,
             })
             .collect();
 
@@ -490,6 +552,9 @@ impl BridgeMetadata {
                 }
                 BridgedEntry::Dehumidifier(dehumidifier) => {
                     endpoints.push(Endpoint::new(dehumidifier.ep_id, &DEHUMIDIFIER_DEVICE_TYPES, &DEHUMIDIFIER_CLUSTERS));
+                }
+                BridgedEntry::Door(door) => {
+                    endpoints.push(Endpoint::new(door.ep_id, &DOOR_DEVICE_TYPES, &DOOR_CLUSTERS));
                 }
             }
         }
